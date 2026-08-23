@@ -1,0 +1,8 @@
+{
+  "whitelist_ids": {
+    "type": "list",
+    "default": [],
+    "description": "额外允许执行撤回操作的 QQ 号。",
+    "hint": "建议按字符串填写 QQ 号；群主、群管理员和 AstrBot 管理员无需配置。"
+  }
+}
