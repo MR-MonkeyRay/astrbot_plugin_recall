@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
-from aiocqhttp.exceptions import ActionFailed
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.message_components import Reply
@@ -18,9 +17,6 @@ CacheKey = tuple[str, str, str]
 UNAUTHORIZED_MESSAGE = "你无权执行撤回操作，请联系群主或群管理员处理。"
 NOT_BOT_MESSAGE = "只能撤回 Bot 发送的消息。"
 NO_RECALLABLE_MESSAGE = "未找到当前群可撤回的 Bot 消息。"
-HISTORY_UNAVAILABLE_MESSAGE = (
-    "无法获取 Bot 最新消息，请检查 OneBot 协议端是否支持群历史接口。"
-)
 DELETE_FAILED_MESSAGE = "撤回失败，请确认消息仍在可撤回时限内。"
 
 
@@ -173,10 +169,11 @@ class RecallPlugin(Star):
             return await self._delete_message(event, key, target_id)
 
     async def _recall_latest_message(self, event: AstrMessageEvent) -> str | None:
-        """Find and recall the latest Bot message for the current group.
+        """Recall the newest cached Bot message for the current group.
 
-        A fresh history lookup wins over the cache. The cache is only used when
-        the lookup fails or no longer includes a known Bot message.
+        The cache is populated after AstrBot sends a group response. Direct
+        recall deliberately performs no history lookup, so it is fast and
+        cannot cross a platform, Bot, or group cache boundary.
 
         Args:
             event: The recall event.
@@ -186,23 +183,9 @@ class RecallPlugin(Star):
         """
         key = self._cache_key(event)
         async with self._group_lock(key):
-            try:
-                target_id = await self._fetch_latest_bot_message_id(event)
-            except Exception:
-                logger.warning(
-                    "Unable to load group history before direct recall.",
-                    exc_info=True,
-                )
-                target_id = self._latest_message_ids.get(key)
-                if target_id is None:
-                    return HISTORY_UNAVAILABLE_MESSAGE
-            else:
-                if target_id is not None:
-                    self._latest_message_ids[key] = target_id
-                else:
-                    target_id = self._latest_message_ids.get(key)
-                    if target_id is None:
-                        return NO_RECALLABLE_MESSAGE
+            target_id = self._latest_message_ids.get(key)
+            if target_id is None:
+                return NO_RECALLABLE_MESSAGE
 
             return await self._delete_message(event, key, target_id)
 
@@ -248,11 +231,7 @@ class RecallPlugin(Star):
         self,
         event: AstrMessageEvent,
     ) -> int | None:
-        """Fetch the newest valid Bot message ID from supported group history.
-
-        NapCat accepts ``message_seq`` and Lagrange.OneBot accepts
-        ``message_id``. Lagrange is tried only when NapCat rejects its argument
-        shape with an OneBot ``ActionFailed`` response.
+        """Fetch the newest valid Bot message ID from NapCat group history.
 
         Args:
             event: A group event associated with the target OneBot client.
@@ -269,23 +248,14 @@ class RecallPlugin(Star):
         if group_id is None or self_id is None:
             raise ValueError("OneBot group or Bot ID is invalid.")
 
-        try:
-            response = await event.bot.call_action(
-                "get_group_msg_history",
-                group_id=group_id,
-                message_seq=0,
-                count=100,
-                reverse_order=False,
-                self_id=self_id,
-            )
-        except ActionFailed:
-            response = await event.bot.call_action(
-                "get_group_msg_history",
-                group_id=group_id,
-                message_id=0,
-                count=100,
-                self_id=self_id,
-            )
+        response = await event.bot.call_action(
+            "get_group_msg_history",
+            group_id=group_id,
+            message_seq=0,
+            count=100,
+            reverse_order=False,
+            self_id=self_id,
+        )
 
         return self._latest_bot_message_id_from_response(response, self_id)
 

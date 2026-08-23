@@ -1,7 +1,7 @@
 name: astrbot_plugin_recall
 display_name: 消息撤回
 desc: 允许授权用户撤回群内 Bot 消息。
-version: v1.0.0
+version: v1.0.1
 author: monkeyray
 support_platforms:
   - aiocqhttp

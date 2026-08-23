@@ -18,7 +18,6 @@ import main
 
 from main import (
     DELETE_FAILED_MESSAGE,
-    HISTORY_UNAVAILABLE_MESSAGE,
     NO_RECALLABLE_MESSAGE,
     NOT_BOT_MESSAGE,
     UNAUTHORIZED_MESSAGE,
@@ -333,8 +332,8 @@ async def test_reply_delete_failure_returns_precise_feedback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_direct_recall_uses_newest_bot_message_from_napcat_history() -> None:
-    """NapCat history is scanned from the returned tail toward the newest Bot ID."""
+async def test_cache_hook_uses_newest_bot_message_from_napcat_history() -> None:
+    """Cache refresh scans the returned tail toward the newest Bot message."""
     bot = FakeBot(
         {
             "get_group_msg_history": history(
@@ -343,16 +342,13 @@ async def test_direct_recall_uses_newest_bot_message_from_napcat_history() -> No
                 {"message_id": 12, "user_id": "300"},
                 {"message_id": 13, "user_id": 9001},
             ),
-            "delete_msg": None,
         },
     )
-    plugin = make_plugin({"whitelist_ids": ["200"]})
+    plugin = make_plugin()
     event = FakeEvent(bot)
 
-    results = [result async for result in plugin.recall(event)]
+    await plugin.cache_latest_message(event)
 
-    assert results == []
-    assert event.stopped
     assert bot.calls == [
         (
             "get_group_msg_history",
@@ -364,47 +360,46 @@ async def test_direct_recall_uses_newest_bot_message_from_napcat_history() -> No
                 "self_id": 9001,
             },
         ),
-        ("delete_msg", {"message_id": 13, "self_id": 9001}),
     ]
+    assert plugin._latest_message_ids[plugin._cache_key(event)] == 13
 
 
 @pytest.mark.asyncio
-async def test_direct_recall_retries_lagrange_only_after_napcat_action_failed() -> None:
-    """The Lagrange parameter shape is a compatibility retry, not a default."""
+async def test_cache_hook_does_not_retry_history_action_failures() -> None:
+    """One configured history contract yields exactly one request."""
     bot = FakeBot(
         {
-            "get_group_msg_history": [
-                ActionFailed({"retcode": 1404}),
-                history({"message_id": 88, "user_id": "9001"}),
-            ],
-            "delete_msg": None,
+            "get_group_msg_history": ActionFailed({"retcode": 1404}),
         },
     )
-    plugin = make_plugin({"whitelist_ids": ["200"]})
+    plugin = make_plugin()
     event = FakeEvent(bot)
+    key = plugin._cache_key(event)
+    plugin._latest_message_ids[key] = 42
 
-    results = [result async for result in plugin.recall(event)]
+    await plugin.cache_latest_message(event)
 
-    assert results == []
-    assert bot.calls[0][1]["message_seq"] == 0
-    assert bot.calls[1] == (
-        "get_group_msg_history",
-        {"group_id": 100, "message_id": 0, "count": 100, "self_id": 9001},
-    )
-    assert bot.calls[2] == ("delete_msg", {"message_id": 88, "self_id": 9001})
+    assert bot.calls == [
+        (
+            "get_group_msg_history",
+            {
+                "group_id": 100,
+                "message_seq": 0,
+                "count": 100,
+                "reverse_order": False,
+                "self_id": 9001,
+            },
+        ),
+    ]
+    assert plugin._latest_message_ids[key] == 42
 
 
 @pytest.mark.asyncio
-async def test_direct_recall_refreshes_before_using_and_clearing_cache() -> None:
-    """A fresh history result beats an older cache entry and is cleared on success."""
-    bot = FakeBot(
-        {
-            "get_group_msg_history": history(
-                {"message_id": 99, "user_id": "9001"},
-            ),
-            "delete_msg": None,
-        },
-    )
+async def test_direct_recall_uses_current_group_cached_message_without_history_lookup() -> (
+    None
+):
+    """Direct recall deletes the current group's cached Bot message immediately."""
+    bot = FakeBot({"delete_msg": None})
     plugin = make_plugin({"whitelist_ids": ["200"]})
     event = FakeEvent(bot)
     key = plugin._cache_key(event)
@@ -413,53 +408,30 @@ async def test_direct_recall_refreshes_before_using_and_clearing_cache() -> None
     results = [result async for result in plugin.recall(event)]
 
     assert results == []
-    assert bot.calls[-1] == ("delete_msg", {"message_id": 99, "self_id": 9001})
+    assert event.stopped
+    assert bot.calls == [("delete_msg", {"message_id": 42, "self_id": 9001})]
     assert key not in plugin._latest_message_ids
 
 
 @pytest.mark.asyncio
-async def test_direct_recall_uses_cache_when_history_errors() -> None:
-    """A failed history request falls back to the in-process message cache."""
-    bot = FakeBot(
-        {
-            "get_group_msg_history": RuntimeError("history unavailable"),
-            "delete_msg": None,
-        },
-    )
+async def test_direct_recall_does_not_use_another_groups_cache() -> None:
+    """A direct command only reads the cache entry for its own group."""
+    bot = FakeBot({})
     plugin = make_plugin({"whitelist_ids": ["200"]})
     event = FakeEvent(bot)
-    key = plugin._cache_key(event)
-    plugin._latest_message_ids[key] = 42
+    other_group_event = FakeEvent(bot, group_id="101")
+    other_key = plugin._cache_key(other_group_event)
+    plugin._latest_message_ids[other_key] = 42
 
-    results = [result async for result in plugin.recall(event)]
+    await assert_feedback(plugin, event, NO_RECALLABLE_MESSAGE)
 
-    assert results == []
-    assert action_names(bot) == ["get_group_msg_history", "delete_msg"]
-    assert bot.calls[-1] == ("delete_msg", {"message_id": 42, "self_id": 9001})
-    assert key not in plugin._latest_message_ids
+    assert bot.calls == []
+    assert plugin._latest_message_ids[other_key] == 42
 
 
 @pytest.mark.asyncio
-async def test_direct_recall_reports_when_history_and_cache_are_unavailable() -> None:
-    """No history support and no runtime cache yields the protocol guidance."""
-    bot = FakeBot(
-        {
-            "get_group_msg_history": [
-                ActionFailed({"retcode": 1404}),
-                ActionFailed({"retcode": 1404}),
-            ],
-        },
-    )
-    plugin = make_plugin({"whitelist_ids": ["200"]})
-    event = FakeEvent(bot)
-
-    await assert_feedback(plugin, event, HISTORY_UNAVAILABLE_MESSAGE)
-    assert action_names(bot) == ["get_group_msg_history", "get_group_msg_history"]
-
-
-@pytest.mark.asyncio
-async def test_direct_recall_reports_when_history_has_no_bot_message() -> None:
-    """A successful history lookup without a Bot message does not delete users' messages."""
+async def test_cache_hook_ignores_history_without_a_bot_message() -> None:
+    """A history refresh never creates a cache entry for a user message."""
     bot = FakeBot(
         {
             "get_group_msg_history": history(
@@ -467,11 +439,25 @@ async def test_direct_recall_reports_when_history_has_no_bot_message() -> None:
             ),
         },
     )
+    plugin = make_plugin()
+    event = FakeEvent(bot)
+
+    await plugin.cache_latest_message(event)
+
+    assert plugin._cache_key(event) not in plugin._latest_message_ids
+    assert action_names(bot) == ["get_group_msg_history"]
+
+
+@pytest.mark.asyncio
+async def test_direct_recall_reports_when_current_group_cache_is_empty() -> None:
+    """A direct command fails safely rather than querying or deleting messages."""
+    bot = FakeBot({})
     plugin = make_plugin({"whitelist_ids": ["200"]})
     event = FakeEvent(bot)
 
     await assert_feedback(plugin, event, NO_RECALLABLE_MESSAGE)
-    assert action_names(bot) == ["get_group_msg_history"]
+
+    assert bot.calls == []
 
 
 @pytest.mark.asyncio
@@ -555,10 +541,7 @@ async def test_feedback_reaches_response_stage_without_holding_group_lock(
     """The real scheduler path sends feedback, runs the hook, then stops safely."""
     bot = FakeBot(
         {
-            "get_group_msg_history": [
-                RuntimeError("initial history unavailable"),
-                history({"message_id": 77, "user_id": "9001"}),
-            ],
+            "get_group_msg_history": history({"message_id": 77, "user_id": "9001"}),
         },
     )
     plugin = make_plugin({"whitelist_ids": ["200"]})
@@ -581,7 +564,7 @@ async def test_feedback_reaches_response_stage_without_holding_group_lock(
 
     await asyncio.wait_for(dispatch(), timeout=1)
 
-    assert event.sent_texts == [HISTORY_UNAVAILABLE_MESSAGE]
+    assert event.sent_texts == [NO_RECALLABLE_MESSAGE]
     assert hook_events == [event]
     assert plugin._latest_message_ids[plugin._cache_key(event)] == 77
     assert event.stopped
